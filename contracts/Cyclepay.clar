@@ -12,8 +12,14 @@
 (define-constant err-already-fulfilled (err u110))
 (define-constant err-insufficient-bid (err u111))
 (define-constant err-invalid-status (err u112))
+(define-constant err-invalid-material (err u113))
+(define-constant err-credit-not-found (err u114))
+(define-constant err-insufficient-credits (err u115))
+(define-constant err-already-retired (err u116))
+(define-constant err-invalid-calculation (err u117))
 
 (define-fungible-token cyclepay)
+(define-fungible-token carbon-credits)
 
 (define-map recyclers
   principal
@@ -48,6 +54,8 @@
 (define-data-var total-recycled uint u0)
 (define-data-var next-request-id uint u1)
 (define-data-var partnership-fee uint u50)
+(define-data-var next-credit-id uint u1)
+(define-data-var carbon-verification-fee uint u25)
 
 (define-map recycling-requests
   uint
@@ -90,6 +98,50 @@
     start-height: uint,
     performance-bonus: uint,
     exclusive-contract: bool
+  }
+)
+
+(define-map carbon-rates
+  uint
+  {
+    plastic-rate: uint,
+    glass-rate: uint,
+    paper-rate: uint,
+    metal-rate: uint
+  }
+)
+
+(define-map carbon-credit-registry
+  uint
+  {
+    owner: principal,
+    material-type: uint,
+    quantity-recycled: uint,
+    credits-generated: uint,
+    generation-height: uint,
+    verified: bool,
+    retired: bool,
+    retirement-height: (optional uint)
+  }
+)
+
+(define-map credit-transactions
+  {transaction-id: uint, credit-id: uint}
+  {
+    from-principal: principal,
+    to-principal: principal,
+    transfer-amount: uint,
+    transaction-height: uint,
+    transaction-type: uint
+  }
+)
+
+(define-map verified-calculators
+  principal
+  {
+    authorized: bool,
+    verification-count: uint,
+    reputation-score: uint
   }
 )
 
@@ -346,3 +398,210 @@
 (define-read-only (get-next-request-id)
   (ok (var-get next-request-id))
 )
+
+(define-public (initialize-carbon-rates)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set carbon-rates u1 {
+      plastic-rate: u15,
+      glass-rate: u8,
+      paper-rate: u12,
+      metal-rate: u25
+    })
+    (ok true)
+  )
+)
+
+(define-public (generate-carbon-credits (material-type uint) (quantity uint))
+  (let
+    (
+      (recycler tx-sender)
+      (credit-id (var-get next-credit-id))
+      (recycler-data (unwrap! (map-get? recyclers recycler) err-not-registered))
+      (carbon-rate-data (unwrap! (map-get? carbon-rates u1) err-invalid-material))
+      (credits-per-unit (if (is-eq material-type u1) (get plastic-rate carbon-rate-data)
+                        (if (is-eq material-type u2) (get glass-rate carbon-rate-data)
+                        (if (is-eq material-type u3) (get paper-rate carbon-rate-data)
+                        (if (is-eq material-type u4) (get metal-rate carbon-rate-data) u0)))))
+      (total-credits (* quantity credits-per-unit))
+    )
+    (asserts! (> quantity u0) err-invalid-amount)
+    (asserts! (> credits-per-unit u0) err-invalid-material)
+    (asserts! (> total-credits u0) err-invalid-calculation)
+    (try! (ft-mint? carbon-credits total-credits recycler))
+    (map-set carbon-credit-registry credit-id {
+      owner: recycler,
+      material-type: material-type,
+      quantity-recycled: quantity,
+      credits-generated: total-credits,
+      generation-height: stacks-block-height,
+      verified: false,
+      retired: false,
+      retirement-height: none
+    })
+    (var-set next-credit-id (+ credit-id u1))
+    (ok credit-id)
+  )
+)
+
+(define-public (verify-carbon-calculation (credit-id uint))
+  (let
+    (
+      (verifier tx-sender)
+      (credit-data (unwrap! (map-get? carbon-credit-registry credit-id) err-credit-not-found))
+      (verifier-data (unwrap! (map-get? verified-calculators verifier) err-owner-only))
+      (verification-fee (var-get carbon-verification-fee))
+    )
+    (asserts! (get authorized verifier-data) err-owner-only)
+    (asserts! (not (get verified credit-data)) err-already-registered)
+    (asserts! (<= verification-fee (ft-get-balance cyclepay (get owner credit-data))) err-insufficient-balance)
+    (try! (ft-transfer? cyclepay verification-fee (get owner credit-data) verifier))
+    (map-set carbon-credit-registry credit-id
+      (merge credit-data {verified: true})
+    )
+    (map-set verified-calculators verifier
+      (merge verifier-data {
+        verification-count: (+ (get verification-count verifier-data) u1),
+        reputation-score: (+ (get reputation-score verifier-data) u5)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (transfer-carbon-credits (recipient principal) (amount uint))
+  (let
+    (
+      (sender tx-sender)
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (<= amount (ft-get-balance carbon-credits sender)) err-insufficient-credits)
+    (try! (ft-transfer? carbon-credits amount sender recipient))
+    (ok true)
+  )
+)
+
+(define-public (retire-carbon-credits (credit-amount uint) (purpose-description (string-ascii 100)))
+  (let
+    (
+      (holder tx-sender)
+      (current-balance (ft-get-balance carbon-credits holder))
+    )
+    (asserts! (> credit-amount u0) err-invalid-amount)
+    (asserts! (<= credit-amount current-balance) err-insufficient-credits)
+    (try! (ft-burn? carbon-credits credit-amount holder))
+    (ok true)
+  )
+)
+
+(define-public (authorize-calculator (calculator principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map-set verified-calculators calculator {
+      authorized: true,
+      verification-count: u0,
+      reputation-score: u0
+    }))
+  )
+)
+
+(define-public (create-carbon-credit-auction (credit-amount uint) (minimum-bid uint) (duration-blocks uint))
+  (let
+    (
+      (seller tx-sender)
+      (auction-id (var-get next-request-id))
+      (expiry-height (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (> credit-amount u0) err-invalid-amount)
+    (asserts! (> minimum-bid u0) err-invalid-amount)
+    (asserts! (<= credit-amount (ft-get-balance carbon-credits seller)) err-insufficient-credits)
+    (asserts! (> duration-blocks u144) err-invalid-amount)
+    (try! (ft-transfer? carbon-credits credit-amount seller (as-contract tx-sender)))
+    (map-set recycling-requests auction-id {
+      center: seller,
+      material-type: u999,
+      quantity-needed: credit-amount,
+      premium-rate: minimum-bid,
+      expiry-height: expiry-height,
+      status: u0,
+      winning-bid: u0,
+      winning-recycler: none
+    })
+    (var-set next-request-id (+ auction-id u1))
+    (ok auction-id)
+  )
+)
+
+(define-public (bid-on-carbon-credits (auction-id uint) (bid-amount uint))
+  (let
+    (
+      (bidder tx-sender)
+      (auction-data (unwrap! (map-get? recycling-requests auction-id) err-request-not-found))
+      (current-winning-bid (get winning-bid auction-data))
+    )
+    (asserts! (is-eq (get material-type auction-data) u999) err-invalid-material)
+    (asserts! (< stacks-block-height (get expiry-height auction-data)) err-request-expired)
+    (asserts! (is-eq (get status auction-data) u0) err-already-fulfilled)
+    (asserts! (> bid-amount (get premium-rate auction-data)) err-insufficient-bid)
+    (asserts! (> bid-amount current-winning-bid) err-insufficient-bid)
+    (asserts! (<= bid-amount (ft-get-balance cyclepay bidder)) err-insufficient-balance)
+    (if (> current-winning-bid u0)
+      (try! (ft-transfer? cyclepay current-winning-bid (as-contract tx-sender) 
+                        (unwrap-panic (get winning-recycler auction-data))))
+      true
+    )
+    (try! (ft-transfer? cyclepay bid-amount bidder (as-contract tx-sender)))
+    (map-set recycling-requests auction-id
+      (merge auction-data {
+        winning-bid: bid-amount,
+        winning-recycler: (some bidder)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (finalize-carbon-auction (auction-id uint))
+  (let
+    (
+      (seller tx-sender)
+      (auction-data (unwrap! (map-get? recycling-requests auction-id) err-request-not-found))
+      (winning-bidder (unwrap! (get winning-recycler auction-data) err-insufficient-bid))
+      (final-price (get winning-bid auction-data))
+      (credit-amount (get quantity-needed auction-data))
+    )
+    (asserts! (is-eq (get center auction-data) seller) err-owner-only)
+    (asserts! (is-eq (get material-type auction-data) u999) err-invalid-material)
+    (asserts! (>= stacks-block-height (get expiry-height auction-data)) err-request-expired)
+    (asserts! (is-eq (get status auction-data) u0) err-already-fulfilled)
+    (try! (ft-transfer? carbon-credits credit-amount (as-contract tx-sender) winning-bidder))
+    (try! (ft-transfer? cyclepay final-price (as-contract tx-sender) seller))
+    (map-set recycling-requests auction-id
+      (merge auction-data {status: u2})
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-carbon-rates)
+  (ok (map-get? carbon-rates u1))
+)
+
+(define-read-only (get-carbon-credit (credit-id uint))
+  (ok (map-get? carbon-credit-registry credit-id))
+)
+
+(define-read-only (get-carbon-balance (holder principal))
+  (ok (ft-get-balance carbon-credits holder))
+)
+
+(define-read-only (get-calculator-info (calculator principal))
+  (ok (map-get? verified-calculators calculator))
+)
+
+(define-read-only (get-next-credit-id)
+  (ok (var-get next-credit-id))
+)
+
+
+
